@@ -31,6 +31,15 @@ ENV PG_MAJOR=${PG_MAJOR}
 # The exact Percona minor is pinned so the image tag matches the installed server
 # version. Find a value with: apt-cache madison percona-postgresql-17
 ARG PG_VERSION=2:17.9-1.bookworm
+# pg_tde is versioned on its own line and its shared library links against symbols
+# of one specific server build. Pin it to the release that ships with PG_VERSION
+# above (Percona ppg-17.9 pairs server 17.9 with pg_tde 2.1.2). Leaving it
+# unpinned lets apt pick a newer pg_tde that the server cannot load.
+ARG PG_TDE_VERSION=1:2.1.2-1.bookworm
+# Percona release repo to enable. A release-specific repo (ppg-17.9) only carries
+# the packages of that release, so the server and pg_tde cannot drift apart. The
+# rolling `ppg-17` repo drops old minors and moves pg_tde forward.
+ARG PERCONA_REPO=ppg-17.9
 
 LABEL org.opencontainers.image.source="https://github.com/appscode-images/postgres"
 LABEL percona.package="Percona Server for PostgreSQL"
@@ -69,7 +78,7 @@ RUN set -eux; \
 	wget -qO /tmp/percona-release.deb "https://repo.percona.com/apt/percona-release_latest.$(lsb_release -sc)_all.deb"; \
 	apt-get install -y --no-install-recommends /tmp/percona-release.deb; \
 	rm -f /tmp/percona-release.deb; \
-	percona-release setup ppg-17; \
+	percona-release setup ${PERCONA_REPO}; \
 	apt-get update; \
 	mkdir -p /etc/postgresql-common; \
 	echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \
@@ -77,7 +86,7 @@ RUN set -eux; \
 	apt-get install -y --no-install-recommends \
 		percona-postgresql-${PG_MAJOR}${PIN} \
 		percona-postgresql-client-${PG_MAJOR}${PIN} \
-		percona-pg-tde${PG_MAJOR} \
+		percona-pg-tde${PG_MAJOR}=${PG_TDE_VERSION} \
 		percona-postgresql-contrib \
 	; \
 	rm -rf /var/lib/apt/lists/*; \
@@ -91,7 +100,19 @@ RUN set -eux; \
 	for _bin in pg_tde_basebackup pg_tde_rewind pg_tde_waldump pg_tde_resetwal; do \
 		test -x "/usr/lib/postgresql/${PG_MAJOR}/bin/${_bin}" \
 			|| { echo "FATAL: required pg_tde tool ${_bin} not found in the image"; exit 1; }; \
-	done
+	done; \
+	# load check: a pg_tde.so built for a different server fails here with
+	# "undefined symbol", so a mismatched server/pg_tde pair can never ship. Start a
+	# throwaway cluster with pg_tde preloaded and create the extension.
+	_bin=/usr/lib/postgresql/${PG_MAJOR}/bin; _d=$(mktemp -d); chown postgres:postgres "$_d"; \
+	gosu_run() { su postgres -c "$*"; }; \
+	gosu_run "$_bin/initdb -D $_d/data >/dev/null"; \
+	gosu_run "$_bin/pg_ctl -D $_d/data -w -o '-c shared_preload_libraries=pg_tde -c listen_addresses= -k $_d' -l $_d/log start" \
+		|| { cat "$_d/log"; echo "FATAL: postgres failed to start with pg_tde preloaded"; exit 1; }; \
+	gosu_run "$_bin/psql -h $_d -d postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION pg_tde'" \
+		|| { cat "$_d/log"; echo "FATAL: CREATE EXTENSION pg_tde failed"; exit 1; }; \
+	gosu_run "$_bin/pg_ctl -D $_d/data -m fast stop" ; \
+	rm -rf "$_d"
 
 # Same PATH / PGDATA / run-dir setup as the official image. KubeDB overrides
 # PGDATA to its own mount at runtime; this default keeps the image usable
